@@ -83,7 +83,9 @@ const sanitizeObject = (obj) => {
   if (typeof obj !== 'object' || obj === null) return obj;
   const sanitized = Array.isArray(obj) ? [] : {};
   for (const [key, value] of Object.entries(obj)) {
-    sanitized[key] = typeof value === 'string' ? sanitizeInput(value) : value;
+    // Recurse so nested values (e.g. cartItems[].name) are escaped too before
+    // they are placed into email HTML.
+    sanitized[key] = typeof value === 'string' ? sanitizeInput(value) : sanitizeObject(value);
   }
   return sanitized;
 };
@@ -104,8 +106,16 @@ const razorpay = new Razorpay({
 
 // SECURITY: JWT secret (from env or auto-generated)
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(64).toString('hex');
-const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'murali_admin';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'MuraliIceCream@2025';
+// Admin credentials must come from the environment. Hardcoded fallbacks in a
+// public repository would let anyone log in as admin when the env vars are unset.
+const ADMIN_USERNAME = process.env.ADMIN_USERNAME;
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
+
+const safeEqual = (a, b) => {
+  const bufA = Buffer.from(String(a ?? ''));
+  const bufB = Buffer.from(String(b ?? ''));
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+};
 
 // CORS Middleware
 app.use((req, res, next) => {
@@ -156,9 +166,13 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
     return res.status(400).json({ success: false, message: 'Username and password are required' });
   }
 
+  if (!ADMIN_USERNAME || !ADMIN_PASSWORD) {
+    return res.status(503).json({ success: false, message: 'Admin login is not configured' });
+  }
+
   const sanitizedUsername = sanitizeInput(username);
 
-  if (sanitizedUsername === ADMIN_USERNAME && password === ADMIN_PASSWORD) {
+  if (safeEqual(sanitizedUsername, ADMIN_USERNAME) && safeEqual(password, ADMIN_PASSWORD)) {
     // Create JWT token (8 hour expiry)
     const token = jwt.sign(
       { username: sanitizedUsername, role: 'admin' },
@@ -297,7 +311,7 @@ app.post('/api/payment/verify', async (req, res) => {
       .update(body.toString())
       .digest('hex');
 
-    const isAuthentic = expectedSignature === razorpay_signature;
+    const isAuthentic = safeEqual(expectedSignature, razorpay_signature);
 
     if (isAuthentic) {
       console.log('Payment verified successfully:', {
