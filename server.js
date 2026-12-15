@@ -8,6 +8,15 @@ import dotenv from 'dotenv';
 import rateLimit from 'express-rate-limit';
 import jwt from 'jsonwebtoken';
 import helmet from 'helmet';
+import mongoose from 'mongoose';
+import Order from './server/models/Order.js';
+import EmailLog from './server/models/EmailLog.js';
+import EmailEvent from './server/models/EmailEvent.js';
+import ProviderReply from './server/models/ProviderReply.js';
+import { prepareOrder, saveOrderOnce, toClientOrder, queueOrderNotifications, retryOrderNotifications, recoverPendingNotifications } from './server/services/orderService.js';
+import { getProviderHealth } from './server/services/email/providers/index.js';
+import { verifyHmac } from './server/services/email/webhookSecurity.js';
+import { Resend } from 'resend';
 
 dotenv.config();
 
@@ -16,7 +25,13 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-import { Resend } from 'resend';
+
+// Render (and most hosts) put the app behind one reverse proxy. Without this every visitor
+// shares the proxy's IP and the rate limiters below throttle the whole site at once.
+app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS || 1));
+
+// Wrap async route handlers so rejected promises reach the error handler instead of hanging.
+const asyncHandler = handler => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 
 // ============================================================
 // SECURITY: Helmet middleware — security headers
@@ -83,9 +98,7 @@ const sanitizeObject = (obj) => {
   if (typeof obj !== 'object' || obj === null) return obj;
   const sanitized = Array.isArray(obj) ? [] : {};
   for (const [key, value] of Object.entries(obj)) {
-    // Recurse so nested values (e.g. cartItems[].name) are escaped too before
-    // they are placed into email HTML.
-    sanitized[key] = typeof value === 'string' ? sanitizeInput(value) : sanitizeObject(value);
+    sanitized[key] = typeof value === 'string' ? sanitizeInput(value) : value;
   }
   return sanitized;
 };
@@ -104,18 +117,13 @@ const razorpay = new Razorpay({
   key_secret: process.env.RAZORPAY_KEY_SECRET,
 });
 
-// SECURITY: JWT secret (from env or auto-generated)
+// Development may use an ephemeral signing secret. Production requires persistent credentials.
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(64).toString('hex');
-// Admin credentials must come from the environment. Hardcoded fallbacks in a
-// public repository would let anyone log in as admin when the env vars are unset.
-const ADMIN_USERNAME = process.env.ADMIN_USERNAME;
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
-
-const safeEqual = (a, b) => {
-  const bufA = Buffer.from(String(a ?? ''));
-  const bufB = Buffer.from(String(b ?? ''));
-  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
-};
+const ADMIN_USERNAME = process.env.ADMIN_USERNAME || '';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+if (process.env.NODE_ENV === 'production' && (!process.env.JWT_SECRET || !ADMIN_USERNAME || !ADMIN_PASSWORD)) {
+  throw new Error('JWT_SECRET, ADMIN_USERNAME and ADMIN_PASSWORD must be configured in production');
+}
 
 // CORS Middleware
 app.use((req, res, next) => {
@@ -131,15 +139,16 @@ app.use((req, res, next) => {
 
   const origin = req.headers.origin;
 
+  // Only allow-listed browser origins get CORS headers. Server-to-server callers (webhooks)
+  // send no Origin header and do not need them.
   if (origin && allowedOrigins.includes(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
-  } else if (!origin) {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Vary', 'Origin');
   }
 
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key');
   res.setHeader('Access-Control-Max-Age', '86400');
 
   if (req.method === 'OPTIONS') {
@@ -151,7 +160,7 @@ app.use((req, res, next) => {
 });
 
 // Middleware
-app.use(bodyParser.json({ limit: '10kb' })); // SECURITY: Limit body size
+app.use(bodyParser.json({ limit: '10kb', verify: (req, res, buffer) => { req.rawBody = Buffer.from(buffer); } })); // preserve raw signed webhook bodies
 
 // Note: Frontend is hosted on Hostinger — Render is API-only.
 // No static file serving needed here.
@@ -162,17 +171,17 @@ app.use(bodyParser.json({ limit: '10kb' })); // SECURITY: Limit body size
 app.post('/api/auth/login', authLimiter, (req, res) => {
   const { username, password } = req.body;
 
+  if (!ADMIN_USERNAME || !ADMIN_PASSWORD) {
+    return res.status(503).json({ success: false, message: 'Admin authentication is not configured' });
+  }
+
   if (!username || !password) {
     return res.status(400).json({ success: false, message: 'Username and password are required' });
   }
 
-  if (!ADMIN_USERNAME || !ADMIN_PASSWORD) {
-    return res.status(503).json({ success: false, message: 'Admin login is not configured' });
-  }
-
   const sanitizedUsername = sanitizeInput(username);
 
-  if (safeEqual(sanitizedUsername, ADMIN_USERNAME) && safeEqual(password, ADMIN_PASSWORD)) {
+  if (sanitizedUsername === ADMIN_USERNAME && password === ADMIN_PASSWORD) {
     // Create JWT token (8 hour expiry)
     const token = jwt.sign(
       { username: sanitizedUsername, role: 'admin' },
@@ -212,52 +221,45 @@ app.get('/api/auth/verify', verifyToken, (req, res) => {
   res.json({ success: true, user: req.user });
 });
 
-// Payment endpoint for Google Pay
-app.post('/api/pay', (req, res) => {
-  const { amount, currency, paymentMethod } = req.body;
-
-  if (!amount || !currency || !paymentMethod) {
-    return res.status(400).json({ success: false, message: 'Missing required fields' });
-  }
-
-  console.log(`Processing payment of ${amount} ${currency} via ${paymentMethod}`);
-
-  setTimeout(() => {
-    res.json({
-      success: true,
-      message: 'Payment processed successfully!',
-      transactionId: 'TXN_' + Math.random().toString(36).substr(2, 9).toUpperCase(),
-      amount: amount,
-      currency: currency
-    });
-  }, 2000);
-});
-
 // Razorpay Payment Routes
 
 // Create Razorpay Order
 app.post('/api/payment/create-order', async (req, res) => {
   try {
+    if (!databaseReady()) return res.status(503).json({ success: false, message: 'Order database is temporarily unavailable' });
     const { amount, currency = 'INR', receipt, orderData } = req.body;
-
-    // Validate amount
-    if (!amount || amount < 1) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid amount'
-      });
+    if (!receipt || !/^[\w.-]{8,40}$/.test(String(receipt))) {
+      return res.status(400).json({ success: false, message: 'A valid payment receipt id is required' });
+    }
+    const checkout = prepareOrder(orderData, {
+      paymentMethod: 'razorpay',
+      idempotencyKey: `razorpay-order:${String(receipt || '')}`,
+    });
+    if (currency !== 'INR' || !Number.isFinite(Number(amount)) || Math.round(Number(amount) * 100) !== Math.round(checkout.totalAmount * 100)) {
+      return res.status(400).json({ success: false, message: 'Order amount does not match the server-calculated total' });
+    }
+    const existingOrder = await Order.findOne({ idempotencyKey: checkout.idempotencyKey });
+    if (existingOrder?.razorpayOrderId && existingOrder.paymentStatus === 'pending') {
+      if (Math.round(existingOrder.totalAmount * 100) !== Math.round(checkout.totalAmount * 100)) {
+        return res.status(409).json({ success: false, message: 'Your cart changed since this payment was started. Please try again.' });
+      }
+      const existingGatewayOrder = await razorpay.orders.fetch(existingOrder.razorpayOrderId);
+      return res.json({ success: true, order: existingGatewayOrder, key_id: process.env.RAZORPAY_KEY_ID });
+    }
+    if (existingOrder?.paymentStatus === 'paid') {
+      return res.status(409).json({ success: false, message: 'This checkout has already been paid' });
     }
 
     const options = {
-      amount: Math.round(amount * 100), // Convert to paise
+      amount: Math.round(checkout.totalAmount * 100), // Convert trusted catalog total to paise
       currency,
-      receipt: receipt || `order_${Date.now()}`,
+      receipt: String(receipt),
       notes: (() => {
-        const customer = orderData?.customerInfo || {};
-        const items = orderData?.cartItems || [];
+        const customer = { ...checkout.customer, ...checkout.delivery };
+        const items = checkout.items;
 
         const productSummary = items
-          .map(item => `${item.quantity}x ${item.name}`)
+          .map(item => `${item.quantity}x ${item.name} (${item.size})`)
           .join(', ') || 'N/A';
 
         const customerName = `${customer.firstName || ''} ${customer.lastName || ''}`.trim() || 'N/A';
@@ -270,14 +272,23 @@ app.post('/api/payment/create-order', async (req, res) => {
 
         return {
           customer_name: customerName,
-          products: productSummary,
-          delivery_address: address,
+          products: productSummary.slice(0, 250),
+          delivery_address: address.slice(0, 250),
           phone: customer.phone || 'N/A',
         };
       })()
     };
 
     const order = await razorpay.orders.create(options);
+    checkout.razorpayOrderId = order.id;
+    checkout.paymentStatus = 'pending';
+    checkout.status = 'pending';
+    checkout.notificationStatus = 'not_started';
+    const persisted = await saveOrderOnce(checkout);
+    if (!persisted.created && persisted.order.razorpayOrderId !== order.id) {
+      const canonicalGatewayOrder = await razorpay.orders.fetch(persisted.order.razorpayOrderId);
+      return res.json({ success: true, order: canonicalGatewayOrder, key_id: process.env.RAZORPAY_KEY_ID });
+    }
 
     res.json({
       success: true,
@@ -294,6 +305,46 @@ app.post('/api/payment/create-order', async (req, res) => {
   }
 });
 
+// Marks a pending Razorpay order as paid after re-checking the payment with Razorpay itself.
+// Used by both the browser verification call and the Razorpay webhook, so an order is confirmed
+// even when the customer closes the tab right after paying. Safe to call more than once.
+async function confirmRazorpayPayment(razorpayOrderId, razorpayPaymentId) {
+  const [payment, razorpayOrder] = await Promise.all([
+    razorpay.payments.fetch(razorpayPaymentId),
+    razorpay.orders.fetch(razorpayOrderId),
+  ]);
+  const pendingOrder = await Order.findOne({ razorpayOrderId });
+  if (!pendingOrder) return { ok: false, status: 404, message: 'No pending order exists for this payment' };
+  const expectedAmount = Math.round(pendingOrder.totalAmount * 100);
+  if (payment.order_id !== razorpayOrderId || payment.status !== 'captured' || payment.amount !== expectedAmount || razorpayOrder.amount !== expectedAmount || payment.currency !== 'INR') {
+    return { ok: false, status: 400, message: 'Payment does not match the verified order total' };
+  }
+  let confirmedOrder;
+  let newlyConfirmed = false;
+  try {
+    confirmedOrder = await Order.findOneAndUpdate(
+      { razorpayOrderId, paymentStatus: 'pending' },
+      { $set: { paymentStatus: 'paid', status: 'paid', razorpayPaymentId } },
+      { new: true, runValidators: true },
+    );
+    newlyConfirmed = Boolean(confirmedOrder);
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+  }
+  confirmedOrder ||= await Order.findOne({ $or: [{ razorpayOrderId }, { razorpayPaymentId }] });
+  if (!confirmedOrder || confirmedOrder.razorpayPaymentId !== razorpayPaymentId) {
+    return { ok: false, status: 409, message: 'Payment was already associated with a different order' };
+  }
+  if (newlyConfirmed) {
+    try { await queueOrderNotifications(confirmedOrder); }
+    catch (notificationError) {
+      await Order.updateOne({ orderId: confirmedOrder.orderId }, { $set: { notificationStatus: 'pending' } });
+      console.error(`[EMAIL] Order ${confirmedOrder.orderId} was saved; notifications are pending recovery: ${notificationError.message}`);
+    }
+  }
+  return { ok: true, order: confirmedOrder, newlyConfirmed };
+}
+
 // Verify Payment
 app.post('/api/payment/verify', async (req, res) => {
   try {
@@ -305,25 +356,37 @@ app.post('/api/payment/verify', async (req, res) => {
     } = req.body;
 
     // Verify signature — SECURITY: This ensures payment was actually processed by Razorpay
-    const body = razorpay_order_id + '|' + razorpay_payment_id;
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature || !orderData) {
+      return res.status(400).json({ success: false, message: 'Payment verification details are incomplete' });
+    }
+    const body = `${razorpay_order_id}|${razorpay_payment_id}`;
     const expectedSignature = crypto
       .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
       .update(body.toString())
       .digest('hex');
 
-    const isAuthentic = safeEqual(expectedSignature, razorpay_signature);
+    const signatureBytes = Buffer.from(String(razorpay_signature), 'hex');
+    const expectedBytes = Buffer.from(expectedSignature, 'hex');
+    const isAuthentic = signatureBytes.length === expectedBytes.length && crypto.timingSafeEqual(signatureBytes, expectedBytes);
 
     if (isAuthentic) {
+      if (!databaseReady()) {
+        return res.status(503).json({ success: false, message: 'Order database is temporarily unavailable. Your payment is verified; contact support with payment ID ' + razorpay_payment_id });
+      }
+      const result = await confirmRazorpayPayment(razorpay_order_id, razorpay_payment_id);
+      if (!result.ok) return res.status(result.status).json({ success: false, message: result.message });
+      const confirmedOrder = result.order;
       console.log('Payment verified successfully:', {
         order_id: razorpay_order_id,
         payment_id: razorpay_payment_id,
       });
 
-      res.json({
+      return res.json({
         success: true,
         message: 'Payment verified successfully',
         payment_id: razorpay_payment_id,
-        order_id: razorpay_order_id
+        order_id: razorpay_order_id,
+        order: toClientOrder(confirmedOrder),
       });
     } else {
       res.status(400).json({
@@ -342,7 +405,8 @@ app.post('/api/payment/verify', async (req, res) => {
 });
 
 // Get Payment Status
-app.get('/api/payment/status/:paymentId', async (req, res) => {
+// Admin only: the payment record contains customer contact and payment-instrument details.
+app.get('/api/payment/status/:paymentId', verifyToken, async (req, res) => {
   try {
     const { paymentId } = req.params;
     const payment = await razorpay.payments.fetch(paymentId);
@@ -370,6 +434,13 @@ app.post('/api/send-contact-email', contactLimiter, async (req, res) => {
 
     if (!email || !name || !message) {
       return res.status(400).json({ success: false, message: 'Missing required fields' });
+    }
+    const rawEmail = String(req.body.email || '').trim();
+    if (rawEmail.length > 254 || !/^[^\s<>@"',;]+@[^\s<>@"',;]+\.[^\s<>@"',;]+$/.test(rawEmail)) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid email address' });
+    }
+    if (name.length > 100 || String(subject || '').length > 150 || message.length > 5000 || String(phone || '').length > 30) {
+      return res.status(400).json({ success: false, message: 'One or more fields are too long' });
     }
 
     const adminEmailHtml = `
@@ -401,16 +472,11 @@ app.post('/api/send-contact-email', contactLimiter, async (req, res) => {
           <p style="margin: 5px 0 0;">Thank You for Contacting Us!</p>
         </div>
         <div style="padding: 20px;">
-          <p>Dear ${name},</p>
+          <p>Hello,</p>
           <p>Thank you for reaching out to us! We have received your message and our team will get back to you as soon as possible.</p>
-          <div style="background-color: #f5f5f5; padding: 15px; border-radius: 5px; margin: 20px 0;">
-            <h3 style="margin-top: 0;">Your Message Summary:</h3>
-            <p style="margin: 5px 0;"><strong>Subject:</strong> ${subject}</p>
-            <p style="margin: 5px 0;"><strong>Message:</strong></p>
-            <div style="background-color: #ffffff; padding: 10px; border-left: 3px solid #ff4d4d; margin-top: 10px;">
-              <p style="white-space: pre-wrap; margin: 0;">${message}</p>
-            </div>
-          </div>
+          <!-- The visitor's message is deliberately not echoed here: this email goes to whatever
+               address was typed into the form, so echoing it would let anyone send arbitrary
+               content from our domain. -->
           <p>We typically respond within 24 hours during business hours.</p>
           <p>Best regards,<br><strong>Murali Icecream Team</strong></p>
         </div>
@@ -424,7 +490,7 @@ app.post('/api/send-contact-email', contactLimiter, async (req, res) => {
 
     const customerMsg = {
       from: `Murali Icecream <${FROM_EMAIL}>`,
-      to: email,
+      to: rawEmail,
       subject: 'Thank you for contacting Murali Icecream',
       html: customerEmailHtml,
     };
@@ -432,9 +498,9 @@ app.post('/api/send-contact-email', contactLimiter, async (req, res) => {
     const adminMsg = {
       from: `Murali Icecream Website <${FROM_EMAIL}>`,
       to: 'muralicecream@gmail.com',
-      subject: `New Contact Form: ${subject} - ${name}`,
+      subject: `New Contact Form: ${String(req.body.subject || 'General').replace(/[\r\n]/g, ' ').slice(0, 150)}`,
       html: adminEmailHtml,
-      replyTo: email,
+      replyTo: rawEmail,
     };
 
     // Send both emails in parallel
@@ -458,117 +524,187 @@ app.post('/api/send-contact-email', contactLimiter, async (req, res) => {
   }
 });
 
-// Send Order Email
-app.post('/api/send-order-email', orderLimiter, async (req, res) => {
+const databaseReady = () => mongoose.connection.readyState === 1;
+
+// Orders are persisted before notification work is queued. Email failure never rolls an order back.
+app.post('/api/orders', orderLimiter, async (req, res) => {
   try {
-    // SECURITY: Sanitize all inputs
-    const orderDetails = sanitizeObject(req.body);
-
-    const {
-      orderId, firstName, lastName, email, phone,
-      address, city, state, pincode,
-      cartItems, addons, totalAmount,
-      paymentMethod
-    } = orderDetails;
-
-    if (!email) {
-      return res.status(400).json({ success: false, message: 'Missing email address' });
+    if (!databaseReady()) return res.status(503).json({ success: false, message: 'Order service is temporarily unavailable' });
+    const idempotencyKey = req.get('Idempotency-Key');
+    const prepared = prepareOrder(req.body, { paymentMethod: 'cod', idempotencyKey });
+    const saved = await saveOrderOnce(prepared);
+    if (saved.created) {
+      try { await queueOrderNotifications(saved.order); }
+      catch (notificationError) {
+        await Order.updateOne({ orderId: saved.order.orderId }, { $set: { notificationStatus: 'pending' } });
+        console.error(`[EMAIL] Order ${saved.order.orderId} was saved; notifications are pending recovery: ${notificationError.message}`);
+      }
     }
-
-    const itemsHtml = Array.isArray(cartItems) ? cartItems.map(item => `
-      <tr>
-        <td style="padding: 10px; border-bottom: 1px solid #eee;">${item.name} x ${item.quantity}</td>
-        <td style="padding: 10px; border-bottom: 1px solid #eee; text-align: right;">₹${(item.price * item.quantity).toFixed(2)}</td>
-      </tr>
-    `).join('') : '<tr><td colspan="2">No items found</td></tr>';
-
-    const addonsHtml = addons && typeof addons === 'object' && !Array.isArray(addons) ? '' : '';
-
-    const emailHtml = `
-      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e0e0e0; border-radius: 8px; overflow: hidden;">
-        <div style="background-color: #ff4d4d; padding: 20px; text-align: center; color: white;">
-          <h1 style="margin: 0;">Murali Icecream</h1>
-          <p style="margin: 5px 0 0;">Order Confirmation</p>
-        </div>
-        <div style="padding: 20px;">
-          <p>Dear ${firstName} ${lastName},</p>
-          <p>Thank you for your order!</p>
-          <div style="background-color: #f5f5f5; padding: 15px; border-radius: 5px; margin: 20px 0;">
-            <p style="margin: 5px 0;"><strong>Order ID:</strong> ${orderId}</p>
-            <p style="margin: 5px 0;"><strong>Date:</strong> ${new Date().toLocaleString()}</p>
-            <p style="margin: 5px 0;"><strong>Payment Method:</strong> ${paymentMethod === 'cod' ? 'Cash on Delivery' : 'Online Payment'}</p>
-          </div>
-          <h3>Order Details</h3>
-          <table style="width: 100%; border-collapse: collapse;">
-            <tr style="background-color: #eee;">
-              <th style="padding: 10px; text-align: left;">Item</th>
-              <th style="padding: 10px; text-align: right;">Price</th>
-            </tr>
-            ${itemsHtml}
-            ${addonsHtml}
-            <tr>
-              <td style="padding: 10px; border-top: 2px solid #333; font-weight: bold;">Total Amount</td>
-              <td style="padding: 10px; border-top: 2px solid #333; text-align: right; font-weight: bold;">₹${Number(totalAmount).toFixed(2)}</td>
-            </tr>
-          </table>
-          <div style="margin-top: 20px; border-top: 1px solid #eee; padding-top: 20px;">
-            <h3>Delivery Details</h3>
-            <p>${address}</p>
-            <p>${city}, ${state} - ${pincode}</p>
-            <p>Phone: ${phone}</p>
-          </div>
-        </div>
-      </div>
-    `;
-
-    if (!resend) {
-      console.warn('Resend not configured — order email skipped');
-      return res.json({ success: true, message: 'Order placed (email skipped — no API key)' });
-    }
-
-    const customerMsg = {
-      from: `Murali Icecream <${FROM_EMAIL}>`,
-      to: email,
-      subject: `Order Confirmation - ${orderId}`,
-      html: emailHtml,
-    };
-
-    const adminMsg = {
-      from: `Murali Icecream System <${FROM_EMAIL}>`,
-      to: 'muralicecream@gmail.com',
-      subject: `New Order Alert: ${orderId} - ₹${Number(totalAmount).toFixed(2)}`,
-      html: `
-        <div style="background-color: #fff0f0; padding: 10px; margin-bottom: 20px; text-align: center; border: 1px solid red; color: #cc0000; border-radius: 4px;">
-          <strong>ADMIN NOTIFICATION: New Order Received</strong>
-        </div>
-        ${emailHtml}
-      `,
-    };
-
-    // Send both emails in parallel
-    const results = await Promise.allSettled([
-      resend.emails.send(customerMsg),
-      resend.emails.send(adminMsg),
-    ]);
-
-    if (results[0].status === 'rejected') {
-      console.error('Error sending customer email:', results[0].reason);
-    }
-    if (results[1].status === 'rejected') {
-      console.error('Error sending admin email:', results[1].reason);
-    }
-
-    res.json({ success: true, message: 'Order confirmation emails sent successfully' });
-
+    return res.status(saved.created ? 201 : 200).json({
+      success: true, order: toClientOrder(saved.order), notificationStatus: saved.order.notificationStatus,
+    });
   } catch (error) {
-    console.error('Error sending order email:', error);
-    res.status(500).json({ success: false, message: 'Failed to send order confirmation email' });
+    console.error('[ORDER] Could not persist COD order:', error.message);
+    return res.status(error.status || 500).json({ success: false, message: error.status ? error.message : 'Could not place order' });
   }
 });
 
+// Removed the old public endpoint that accepted arbitrary email/order details from any caller.
+app.post('/api/send-order-email', orderLimiter, (_req, res) => {
+  res.status(410).json({ success: false, message: 'Order emails are sent only for server-persisted orders' });
+});
+
+app.get('/api/admin/email/health', verifyToken, (_req, res) => {
+  res.json({ database: databaseReady() ? 'connected' : 'unavailable', providers: getProviderHealth() });
+});
+
+app.get('/api/admin/orders', verifyToken, asyncHandler(async (_req, res) => {
+  if (!databaseReady()) return res.status(503).json({ success: false, message: 'Order database is unavailable' });
+  const orders = await Order.find().sort({ orderDate: -1 }).limit(100).lean();
+  const orderIds = orders.map(order => order.orderId);
+  const logs = await EmailLog.find({ orderId: { $in: orderIds } }).select('-recipient').lean();
+  const logMap = new Map();
+  for (const log of logs) logMap.set(log.orderId, [...(logMap.get(log.orderId) || []), log]);
+  res.json({ success: true, orders: orders.map(order => ({ ...order, notifications: logMap.get(order.orderId) || [] })) });
+}));
+
+app.post('/api/orders/:orderId/notifications/retry', verifyToken, orderLimiter, asyncHandler(async (req, res) => {
+  if (!databaseReady()) return res.status(503).json({ success: false, message: 'Order database is unavailable' });
+  const result = await retryOrderNotifications(req.params.orderId);
+  if (result.error === 'not_found') return res.status(404).json({ success: false, message: 'Order not found' });
+  if (!result.retryable) return res.status(409).json({ success: false, message: 'There are no failed notifications to retry' });
+  const notifications = await EmailLog.find({ orderId: req.params.orderId }).select('-recipient').lean();
+  return res.json({ success: true, orderId: req.params.orderId, notifications });
+}));
+
+app.get('/api/admin/orders/:orderId/replies', verifyToken, asyncHandler(async (req, res) => {
+  if (!databaseReady()) return res.status(503).json({ success: false, message: 'Order database is unavailable' });
+  const replies = await ProviderReply.find({ orderId: req.params.orderId }).sort({ receivedAt: -1 }).lean();
+  return res.json({ success: true, replies });
+}));
+
+const deliveryStates = {
+  delivery: 'delivered', delivered: 'delivered', 'email.delivered': 'delivered',
+  bounce: 'bounced', bounced: 'bounced', 'email.bounced': 'bounced', 'soft bounce': 'bounced',
+  reject: 'rejected', rejected: 'rejected', 'email.failed': 'failed',
+  open: 'opened', opened: 'opened', 'email.opened': 'opened',
+  click: 'clicked', clicked: 'clicked', 'email.clicked': 'clicked',
+};
+
+async function recordProviderEvent(provider, event) {
+  const messageId = event.message_id || event.email_id || null;
+  const eventId = event.event_id || event.id || `${event.event || event.type}:${messageId}:${event.timestamp || ''}`;
+  try {
+    await EmailEvent.create({ provider, eventId: String(eventId), messageId, type: String(event.event || event.type || 'unknown'), occurredAt: event.timestamp ? new Date(typeof event.timestamp === 'number' ? event.timestamp * 1000 : event.timestamp) : new Date(), payload: { reason: event.reason || event.response || null } });
+  } catch (error) {
+    if (error.code === 11000) return;
+    throw error;
+  }
+  const deliveryStatus = deliveryStates[String(event.event || event.type || '').toLowerCase()];
+  if (messageId && deliveryStatus) await EmailLog.updateOne({ provider, messageId }, { $set: { deliveryStatus } });
+}
+
+app.post('/api/webhooks/email/mailtrap', async (req, res) => {
+  if (!verifyHmac(req.rawBody, req.get('Mailtrap-Signature'), process.env.MAILTRAP_WEBHOOK_SECRET)) {
+    return res.status(401).json({ success: false, message: 'Invalid webhook signature' });
+  }
+  if (!databaseReady()) return res.status(503).json({ success: false, message: 'Webhook storage is unavailable' });
+  try {
+    const events = Array.isArray(req.body?.events) ? req.body.events : [];
+    for (const event of events) await recordProviderEvent('mailtrap', event);
+    return res.sendStatus(200);
+  } catch (error) {
+    console.error('[EMAIL] Mailtrap webhook processing failed:', error.message);
+    return res.sendStatus(500);
+  }
+});
+
+app.post('/api/webhooks/email/smtpfast', async (req, res) => {
+  if (!verifyHmac(req.rawBody, req.get('X-SMTPfast-Signature'), process.env.SMTPFAST_WEBHOOK_SECRET)) {
+    return res.status(401).json({ success: false, message: 'Invalid webhook signature' });
+  }
+  if (!databaseReady()) return res.status(503).json({ success: false, message: 'Webhook storage is unavailable' });
+  try {
+    const event = req.body || {};
+    if (event.type === 'email.received') {
+      const inboundId = event.data?.id;
+      if (!inboundId || !process.env.SMTPFAST_API_KEY) return res.sendStatus(202);
+      const response = await fetch(`https://smtpfa.st/api/v1/emails/receiving/${encodeURIComponent(inboundId)}`, {
+        headers: { authorization: `Bearer ${process.env.SMTPFAST_API_KEY}` },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok) return res.sendStatus(502);
+      const email = await response.json();
+      const subject = String(email.subject || event.data.subject || '');
+      const orderId = subject.match(/MIC-\d{8}-[A-Z0-9]{8}/i)?.[0]?.toUpperCase();
+      const from = String(email.from || event.data.from || '').match(/<([^>]+)>/)?.[1] || String(email.from || event.data.from || '');
+      const providerEmail = String(process.env.PROVIDER_EMAIL || '').toLowerCase();
+      const inboundAddress = String(process.env.SMTPFAST_INBOUND_ADDRESS || '').toLowerCase();
+      const recipients = [...(Array.isArray(email.to) ? email.to : [email.to]), ...(Array.isArray(email.received_for) ? email.received_for : [])].map(value => String(value).toLowerCase());
+      if (!orderId || !providerEmail || !inboundAddress || from.toLowerCase() !== providerEmail || !recipients.includes(inboundAddress)) return res.sendStatus(202);
+      const order = await Order.findOne({ orderId });
+      if (!order) return res.sendStatus(202);
+      await ProviderReply.updateOne({ inboundId }, { $setOnInsert: {
+        provider: 'smtpfast', inboundId, orderId, from,
+        subject: subject.slice(0, 300), text: String(email.text || '').slice(0, 20000),
+        receivedAt: email.created_at ? new Date(email.created_at) : new Date(),
+      } }, { upsert: true });
+      await Order.updateOne({ orderId }, { $set: { providerCommunicationStatus: 'replied' } });
+      return res.sendStatus(200);
+    }
+    await recordProviderEvent('smtpfast', event);
+    return res.sendStatus(200);
+  } catch (error) {
+    console.error('[EMAIL] SMTPfast webhook processing failed:', error.message);
+    return res.sendStatus(500);
+  }
+});
+
+// Razorpay webhook: confirms paid orders even when the customer closes the browser after paying.
+// Configure in Razorpay Dashboard → Webhooks with events payment.captured and order.paid,
+// URL https://<backend>/api/webhooks/razorpay and secret RAZORPAY_WEBHOOK_SECRET.
+app.post('/api/webhooks/razorpay', asyncHandler(async (req, res) => {
+  if (!verifyHmac(req.rawBody, req.get('X-Razorpay-Signature'), process.env.RAZORPAY_WEBHOOK_SECRET)) {
+    return res.status(401).json({ success: false, message: 'Invalid webhook signature' });
+  }
+  // 503 makes Razorpay retry later, so a brief database outage does not lose the order.
+  if (!databaseReady()) return res.status(503).json({ success: false, message: 'Order database is unavailable' });
+  const event = req.body?.event;
+  const payment = req.body?.payload?.payment?.entity;
+  if (!['payment.captured', 'order.paid'].includes(event) || !payment?.id || !payment?.order_id) {
+    return res.sendStatus(200);
+  }
+  const result = await confirmRazorpayPayment(payment.order_id, payment.id);
+  if (!result.ok) console.warn(`[PAYMENT] Webhook for ${payment.order_id} not applied: ${result.message}`);
+  else if (result.newlyConfirmed) console.info(`[PAYMENT] Order ${result.order.orderId} confirmed by webhook`);
+  return res.sendStatus(200);
+}));
+
 // Frontend is served by Hostinger — no catchall route needed.
 
-// Start the server
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Server is running on http://localhost:${PORT}`);
+// Last-resort error handler: log the error and return a generic JSON response.
+// eslint-disable-next-line no-unused-vars
+app.use((error, _req, res, _next) => {
+  console.error('[SERVER] Unhandled route error:', error);
+  if (res.headersSent) return;
+  res.status(error.status || 500).json({ success: false, message: 'Internal server error' });
 });
+
+export { app, verifyHmac };
+
+async function startServer() {
+  if (process.env.MONGODB_URI) {
+    try {
+      await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 8000 });
+      console.info('[DB] MongoDB connected');
+      await recoverPendingNotifications();
+    } catch (error) {
+      console.error('[DB] MongoDB connection failed; order endpoints will return 503:', error.message);
+    }
+  } else {
+    console.warn('[DB] MONGODB_URI is not configured; order endpoints will return 503');
+  }
+  app.listen(PORT, '0.0.0.0', () => console.log(`Server is running on port ${PORT}`));
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) startServer();
