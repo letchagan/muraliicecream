@@ -9,12 +9,14 @@
   "private": true,
   "scripts": {
     "dev": "vite",
-    "build": "node tools/generate-llms.js || true && vite build",
+    "build": "vite build",
     "build:prod": "vite build --mode production",
     "preview": "vite preview",
     "start": "node server.js",
+    "test": "node --test tests/emailService.test.js tests/checkout.test.js",
     "deploy": "npm run build && echo Build completed! Upload dist folder contents to Hostinger.",
-    "favicon": "node tools/convert-svg-to-ico.js"
+    "favicon": "node tools/convert-svg-to-ico.js",
+    "prebuild": "node tools/generate-llms.js"
   },
   "dependencies": {
     "@emotion/is-prop-valid": "^1.2.1",
@@ -39,6 +41,7 @@
     "helmet": "^8.2.0",
     "jsonwebtoken": "^9.0.3",
     "lucide-react": "^0.285.0",
+    "mongoose": "^8.24.5",
     "node-fetch": "^3.3.2",
     "razorpay": "^2.9.6",
     "react": "^18.2.0",
@@ -47,7 +50,8 @@
     "react-router-dom": "^6.16.0",
     "resend": "^6.16.0",
     "tailwind-merge": "^1.14.0",
-    "tailwindcss-animate": "^1.0.7"
+    "tailwindcss-animate": "^1.0.7",
+    "three": "0.160.1"
   },
   "devDependencies": {
     "@babel/generator": "^7.27.0",
