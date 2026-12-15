@@ -169,9 +169,13 @@ export async function queueOrderNotifications(order) {
   if (!isEmail(providerEmail)) {
     console.error(`[EMAIL] Order ${order.orderId} notification is pending: PROVIDER_EMAIL is not configured`);
   }
+  // A missing PROVIDER_EMAIL must not block the customer's confirmation:
+  // the shop notice is only queued once an address is configured.
   const entries = [
     { orderId: order.orderId, type: 'CUSTOMER_CONFIRMATION', recipient: order.customer.email },
-    { orderId: order.orderId, type: 'PROVIDER_NOTIFICATION', recipient: isEmail(providerEmail) ? providerEmail : '' },
+    ...(isEmail(providerEmail)
+      ? [{ orderId: order.orderId, type: 'PROVIDER_NOTIFICATION', recipient: providerEmail }]
+      : []),
   ];
   const logs = await Promise.all(entries.map(entry => EmailLog.findOneAndUpdate(
     { orderId: entry.orderId, type: entry.type },
